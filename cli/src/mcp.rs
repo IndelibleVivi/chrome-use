@@ -702,7 +702,7 @@ fn extended_tools() -> Vec<Value> {
         }),
         json!({
             "name": TOOL_TABS,
-            "description": "List browser tabs (all: every tab in the profile, the user's own too, read-only), open or duplicate tabs, explicitly adopt existing tabs, inspect tabs, close tabs, or switch tabs. External Chrome listings include ownership; there, close accepts only session-created tabs (force: the user's own, on their request) and switch accepts only created/adopted tabs.",
+            "description": "List browser tabs (all: every tab in the profile, the user's own too, read-only; match/host/owner narrow that listing), open or duplicate tabs, explicitly adopt existing tabs, inspect tabs, close tabs, or switch tabs. External Chrome listings include ownership; there, close accepts only session-created tabs (force: the user's own, on their request) and switch accepts only created/adopted tabs.",
             "inputSchema": build_schema(obj(&[
                 ("action", json!({ "type": "string", "enum": ["list", "new", "duplicate", "adopt", "inspect", "close", "switch", "done", "cleanup"], "description": "Tab operation to perform. done: end the task — keep only the tabs named in keep (left for the user, ungrouped) and close every other tab this session opened; call it at the end of every task and decide what to keep yourself, without asking the user. cleanup: close the tab groups of ended sessions now." })),
                 ("keep", json!({ "type": "array", "items": { "type": "string" }, "description": "With action=done: tab ids (t2, a label, a target id or chrome-tab:<id>) to leave open for the user: a page they asked to see, a result to act on, a logged-in page for them to finish. Leave it out to close everything." })),
@@ -715,6 +715,9 @@ fn extended_tools() -> Vec<Value> {
                 ("full", json!({ "type": "boolean", "description": "With action=list: emit untruncated tab URLs (--full)." })),
                 ("all", json!({ "type": "boolean", "description": "With action=list: list every tab in the connected Chrome profile across all windows, including the user's own and other sessions' tabs, by observation only (--all). Each row has a handle, window, active, title, url and owner (self / session <name> / user). Use it when the user asks which tabs they have open or to find one of their tabs." })),
                 ("limit", json!({ "type": "integer", "minimum": 1, "maximum": 1000, "description": "With action=list and all: at most this many rows (default 200) (--limit)." })),
+                ("match", json!({ "type": "string", "minLength": 1, "description": "With action=list and all: keep tabs whose title or url contains this literal text, case-insensitive (--match)." })),
+                ("host", json!({ "type": "string", "minLength": 1, "description": "With action=list and all: keep tabs whose hostname is this host or one of its subdomains, on a dot boundary (--host)." })),
+                ("owner", json!({ "type": "string", "enum": ["self", "session", "user"], "description": "With action=list and all: keep only this session's tabs, another session's tabs, or the user's own (--owner)." })),
                 ("force", json!({ "type": "boolean", "description": "With action=close: close a tab this session did not create, e.g. the user's own tab named by its handle from list all (--force). Only when the user asked you to close that tab." })),
             ]), &["action"]),
         }),
@@ -2092,18 +2095,34 @@ fn call_scroll(arguments: &Value) -> Result<Value, ProtocolError> {
     run_tool(arguments, args)
 }
 
-/// `tab list [--full]` | `tab new [url] [--label <name>]` | `tab duplicate
-/// [tabId] [--label <name>]` | `tab adopt <spec>` | `tab inspect <tabId>` |
-/// `tab close [tabId]` | `tab <tabId> [--activate]`.
+/// `tab list [--full] [--all [--limit <n>] [--match <text>] [--host <hostname>]
+/// [--owner self|session|user]]` | `tab new [url] [--label <name>]` | `tab
+/// duplicate [tabId] [--label <name>]` | `tab adopt <spec>` | `tab inspect
+/// <tabId>` | `tab close [tabId]` | `tab <tabId> [--activate]`.
 fn call_tabs(arguments: &Value) -> Result<Value, ProtocolError> {
     run_tool(arguments, tabs_args(arguments)?)
 }
 
 fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
     let action = required_string(arguments, "action")?;
+    let filters = ["match", "host", "owner"];
+    if action != "list" && filters.iter().any(|key| arguments.get(*key).is_some()) {
+        return Err(ProtocolError::invalid_params(
+            "chrome_use_tabs: match, host and owner require action=list with all=true",
+        ));
+    }
     let mut args = vec!["tab".to_string()];
     match action.as_str() {
         "list" => {
+            // A misspelled filter could otherwise return the whole profile.
+            if let Some(key) = arguments.as_object().and_then(|obj| obj.keys().find(|k| {
+                !matches!(k.as_str(), "action" | "session" | "timeoutMs" | "all" | "full" | "limit")
+                    && !filters.contains(&k.as_str())
+            })) {
+                return Err(ProtocolError::invalid_params(format!(
+                    "chrome_use_tabs: unknown list argument {key:?}"
+                )));
+            }
             args.push("list".to_string());
             if optional_bool(arguments, "full")?.unwrap_or(false) {
                 args.push("--full".to_string());
@@ -2115,6 +2134,17 @@ fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
                     args.push(limit.to_string());
                 }
             }
+            for field in filters {
+                if arguments.get(field).is_some() {
+                    args.push(format!("--{field}"));
+                    args.push(required_string(arguments, field)?);
+                }
+            }
+            // Reject malformed values before spawning a CLI, including values
+            // that the child would consume as global switches.
+            let rest: Vec<_> = args[1..].iter().map(String::as_str).collect();
+            crate::commands::tab_list_command("", &rest)
+                .map_err(|error| ProtocolError::invalid_params(error.format()))?;
         }
         "new" => {
             args.push("new".to_string());
@@ -3110,6 +3140,49 @@ mod tests {
                 .unwrap(),
             vec!["tab", "list", "--all", "--limit", "30"]
         );
+        assert_eq!(
+            tabs_args(&json!({
+                "action": "list",
+                "all": true,
+                "limit": 30,
+                "match": "Report",
+                "host": "docs.example",
+                "owner": "user",
+            }))
+            .ok()
+            .unwrap(),
+            vec![
+                "tab",
+                "list",
+                "--all",
+                "--limit",
+                "30",
+                "--match",
+                "Report",
+                "--host",
+                "docs.example",
+                "--owner",
+                "user",
+            ]
+        );
+        assert!(tabs_args(&json!({ "action": "list", "match": "Report" })).is_err());
+        assert!(tabs_args(&json!({ "action": "list", "all": true, "owner": "everyone" })).is_err());
+        assert!(tabs_args(&json!({ "action": "new", "match": "Report" })).is_err());
+        for invalid in [
+            json!({"action":"list", "all":true, "hots":"example.com"}),
+            json!({"action":"list", "all":true, "host":null}),
+            json!({"action":"list", "all":true, "host":"https://example.com"}),
+            json!({"action":"list", "all":true, "match":"  "}),
+            json!({"action":"list", "all":true, "match":"--session"}),
+            json!({"action":"list", "all":true, "match":"-p"}),
+            json!({"action":"close", "host":null}),
+        ] {
+            assert!(tabs_args(&invalid).is_err(), "{invalid}");
+        }
+        assert!(tabs_args(&json!({
+            "action":"list", "all":true, "session":"alpha", "timeoutMs":500, "owner":"self"
+        }))
+        .is_ok());
         // `limit` means nothing without `all`.
         assert_eq!(
             tabs_args(&json!({ "action": "list", "limit": 30 }))

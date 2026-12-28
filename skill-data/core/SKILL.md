@@ -81,7 +81,8 @@ stable ids (`t1`, `t2`, ...); switch with `tab select t2` (ids, not
 positions); `open --new-tab <url>` opens another. A background tab still
 works: `wait --text` instead of activating it. Never `--activate`, `--front`
 or `bringToFront` unless the user asked to see the tab, and never touch tabs
-you did not open or adopt (`tab list --all`, `--force`: `core/tabs`).
+you did not open or adopt (`tab list --all`; narrow it with `--match`,
+`--host`, `--owner`; `--force`: `core/tabs`).
 
 **End every task that opened tabs with `done`.** Decide yourself; do not ask.
 `done --keep <tab>` (repeatable; bare `--keep` is the active tab) leaves a

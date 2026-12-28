@@ -70,7 +70,7 @@
       <p class="du-lede">On the Chrome extension relay, AI tabs open as background tabs in the window you are using, with one tab group per project in each window; sessions whose daemon starts with <code>--window dedicated</code> share one background window instead, and the user keeps their own window. Login state belongs to the shared profile. Only browsers started separately with <code>--launch</code> have isolated cookies and storage.</p>
       <p>With <code>--window dedicated</code>, existing windows containing only verified agent tabs are reused, including fullscreen windows. Lost records recover an existing agent window before creating another. User tabs are never moved or deleted to reclaim a window. A window with your own tabs mixed in becomes yours: its agent tabs keep working, and new agent tabs go to one fresh agent window that later sessions share. Failed placeholder cleanup retains its identity and reports failure. Even the first <code>tab list --all</code> call starts no daemon and creates no window, tab or page attachment.</p>
 
-      <p>After a refused first <code>open</code>, <code>tab list --all</code> can still inspect the session's bound profile or configured CDP endpoint passively. It creates no driving connection and does not bypass mixed-window guards.</p>
+      <p>After a refused first <code>open</code>, <code>tab list --all</code> can still inspect the session's bound profile or configured CDP endpoint passively, with the same <code>--match</code>, <code>--host</code> and <code>--owner</code> filters. It creates no driving connection and respects mixed-window guards. The CLI checks that a running daemon advertises <code>tab-list-filters</code> and confirms the requested filters.</p>
 
       <div class="du-callout note">
         <p>With ab-connect 0.5.50+, a native host disconnect schedules a first retry after 1 second. Repeated failures back off through 2, 4, 8, 16 and at most 30 seconds; confirmation resets the backoff. Chrome's alarm remains the worker-restart fallback. Command and event waits end when the old socket closes, even while a session or inspector holds its client. Old replies are not replayed into a replacement host; reconnect rebuilds current validated tab records. Failed sends or lost replies report <code>action_outcome_unknown</code> with <code>retryable: false</code>. Inspect the page before repeating an interrupted write.</p>
@@ -301,7 +301,8 @@
       <p>
         <code>tab list --all</code> shows every tab in the profile with its owner: this session, <code>session
         &lt;name&gt;</code> (with whether that session is live) or the user, other sessions grouped by name. It only
-        observes. Acting on another session's or the user's tab needs <code>--tab &lt;handle&gt; --force</code>, only
+        observes and can be narrowed with <code>--match</code>, <code>--host</code> and <code>--owner</code>. Acting
+        on another session's or the user's tab needs <code>--tab &lt;handle&gt; --force</code>, only
         when the user asked; the result warns when that session is live and may be driving the tab. See
         <a href="/en/commands.html">Commands</a>.
       </p>
