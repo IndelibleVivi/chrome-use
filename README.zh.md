@@ -4,6 +4,9 @@
 > 下方徽章、发行版和安装命令均来自上游。请使用从本分支编译的 CLI，先检查 `chrome-use tab --help` 是否列出 `--host <hostname>`。
 > 上游 v1.7.9 可能静默忽略筛选条件，返回无关标签。
 >
+> 本分支还会在本地 friction 日志中记录 [`DOM.enable` 超时诊断](skill-data/core/references/troubleshooting.md#friction-log-and-bug-reports)。
+> 配套使用本分支的 CLI 和扩展，可查看同一次调试器连接中是否已有成功的 `DOM.enable` 调用。
+>
 > `chrome-use tab list --all --host example.com --match report --owner user --limit 5`
 
 **让助手在你已经登录的 Chrome 里操作网页。**

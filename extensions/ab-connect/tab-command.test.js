@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 
 import { sendTabCommand } from './tab-command.js'
+import { resolveFirstLiveTab } from './tab-liveness.js'
 
 function fixture(error, recoveredTab = 42) {
   const sent = []
@@ -68,6 +69,254 @@ test('ordinary page errors do not trigger attachment recovery', async () => {
   await assert.rejects(sendTabCommand(7, 'DOM.resolveNode', {}, undefined, f.deps), e => e === error)
   assert.deepEqual(f.detached, [])
   assert.deepEqual(f.recovered, [])
+})
+
+test('only page-level DOM.enable success marks its captured attachment state', async () => {
+  const page = { hadSuccess: false }
+  await sendTabCommand(7, 'DOM.enable', {}, undefined, {
+    async sendCommand() { return { ok: true } },
+    domStateFor: () => page,
+  })
+  assert.equal(page.hadSuccess, true)
+
+  const childParent = { hadSuccess: false }
+  await sendTabCommand(7, 'DOM.enable', {}, 'child-frame', {
+    async sendCommand() { return {} },
+    domStateFor: () => childParent,
+  })
+  assert.equal(childParent.hadSuccess, false, 'a child-frame attachment is not the page attachment')
+
+  await sendTabCommand(7, 'DOM.disable', {}, undefined, {
+    async sendCommand() { return {} },
+    domStateFor: () => page,
+  })
+  assert.equal(page.hadSuccess, true, 'DOM.disable does not erase the observed success')
+
+  await sendTabCommand(7, 'Page.getFrameTree', {}, undefined, {
+    async sendCommand() { return {} },
+    domStateFor: () => page,
+  })
+  assert.equal(page.hadSuccess, true)
+})
+
+test('a DOM.enable timeout carries the prior success captured at dispatch', async () => {
+  for (const priorSuccess of [true, false]) {
+    const state = { hadSuccess: priorSuccess }
+    const error = new Error('relay timeout after 5ms: chrome.debugger.sendCommand(DOM.enable)')
+    error.name = 'RelayTimeoutError'
+    await assert.rejects(
+      sendTabCommand(7, 'DOM.enable', {}, undefined, {
+        async sendCommand() {
+          // Another command can succeed while the first one is still in flight.
+          state.hadSuccess = true
+          throw error
+        },
+        domStateFor: () => state,
+      }),
+      e => e === error,
+    )
+    assert.match(error.message, new RegExp(`\\[dom-enable-prior-success=${priorSuccess}\\]`))
+  }
+
+  const childError = new Error('relay timeout after 5ms: chrome.debugger.sendCommand(DOM.enable)')
+  childError.name = 'RelayTimeoutError'
+  await assert.rejects(
+    sendTabCommand(7, 'DOM.enable', {}, 'child-frame', {
+      async sendCommand() { throw childError },
+      domStateFor: () => ({ hadSuccess: true }),
+    }),
+    e => e === childError,
+  )
+  assert.doesNotMatch(childError.message, /dom-enable-prior-success/,
+    'a child timeout must not inherit the parent attachment success')
+
+  const legacyError = new Error('relay timeout after 5ms: chrome.debugger.sendCommand(DOM.enable)')
+  legacyError.name = 'RelayTimeoutError'
+  await assert.rejects(
+    sendTabCommand(7, 'DOM.enable', {}, undefined, {
+      async sendCommand() { throw legacyError },
+    }),
+    e => e === legacyError,
+  )
+  assert.doesNotMatch(legacyError.message, /dom-enable-prior-success/,
+    'missing extension state stays unknown')
+})
+
+test('a retry snapshots the replacement attachment before its own send', async () => {
+  const retryError = new Error('relay timeout after 5ms: chrome.debugger.sendCommand(DOM.enable) retry')
+  retryError.name = 'RelayTimeoutError'
+  const firstState = { hadSuccess: true }
+  let current = firstState
+  let attempts = 0
+  await assert.rejects(
+    sendTabCommand(7, 'DOM.enable', {}, undefined, {
+      async sendCommand() {
+        attempts++
+        if (attempts === 1) throw new Error('Debugger is not attached to the tab with id: 7.')
+        throw retryError
+      },
+      domStateFor: () => current,
+      detachTab() { current = { hadSuccess: false } },
+      async recoverSessionTab() { return 7 },
+    }),
+    e => e === retryError,
+  )
+  assert.equal(attempts, 2)
+  assert.match(retryError.message, /\[dom-enable-prior-success=false\]/)
+  assert.equal(firstState.hadSuccess, true, 'the old attachment state is unchanged')
+
+  const oldState = { hadSuccess: false }
+  current = oldState
+  attempts = 0
+  const result = await sendTabCommand(7, 'DOM.enable', {}, undefined, {
+    async sendCommand() {
+      attempts++
+      if (attempts === 1) throw new Error('Debugger is not attached to the tab with id: 7.')
+      return { ok: true }
+    },
+    domStateFor: () => current,
+    detachTab() { current = { hadSuccess: false } },
+    async recoverSessionTab() { return 7 },
+  })
+  assert.deepEqual(result, { ok: true })
+  assert.equal(oldState.hadSuccess, false)
+  assert.equal(current.hadSuccess, true, 'the retry marks only its own attachment state')
+})
+
+function domAttachmentFixture() {
+  const source = readFileSync(new URL('./background.js', import.meta.url), 'utf8')
+  const start = source.indexOf('function newTabEntry(')
+  const end = source.indexOf('async function sweepIdleTabs(', start)
+  assert.ok(start >= 0 && end > start)
+  const context = {
+    console,
+    Map,
+    tabs: new Map(),
+    childSessionToTab: new Map(),
+    reloadStates: new Map(),
+    newReloadState: () => ({}),
+    cursorSettings: {},
+    port: null,
+    cursorOverlay: { attached: async () => {} },
+    stealthBlockReason: () => null,
+    trackedDebuggerCommand: async () => ({}),
+    withRelayTimeout: promise => promise,
+    setBadge() {},
+    chrome: { debugger: { attach: async () => {}, detach: async () => {} } },
+  }
+  vm.createContext(context)
+  vm.runInContext(
+    source.slice(start, end) +
+      '\nglobalThis.newTabEntry = newTabEntry; globalThis.reattachTab = reattachTab;' +
+      ' globalThis.softDetachTab = softDetachTab;',
+    context,
+  )
+  return context
+}
+
+test('a late DOM.enable success on an old attachment cannot mark the reattached one', async () => {
+  const bg = domAttachmentFixture()
+  const entry = bg.newTabEntry(7, 'cb-tab-7', 'T7', true)
+  bg.tabs.set(7, entry)
+  const oldState = entry.domState
+  let finishSend
+  let startedSend
+  const started = new Promise(resolve => { startedSend = resolve })
+  const pending = sendTabCommand(7, 'DOM.enable', {}, undefined, {
+    sendCommand() {
+      startedSend()
+      return new Promise(resolve => { finishSend = resolve })
+    },
+    domStateFor: tabId => bg.tabs.get(tabId)?.domState ?? null,
+  })
+  await started
+  bg.softDetachTab(7, entry, 'user')
+  assert.equal(entry.domState, null)
+  await bg.reattachTab(7, entry)
+  assert.notEqual(entry.domState, oldState, 'reattach installs a fresh attachment state')
+  finishSend({ ok: true })
+  await pending
+  assert.equal(oldState.hadSuccess, true, 'only the captured old object saw the late success')
+  assert.equal(entry.domState.hadSuccess, false, 'the reattached attachment stays unmarked')
+})
+
+test('a successful DOM.enable replay marks only the reattached attachment', async () => {
+  const bg = domAttachmentFixture()
+  const entry = bg.newTabEntry(7, 'cb-tab-7', 'T7', true)
+  entry.replay.set('DOM.enable', { method: 'DOM.enable', params: undefined })
+  bg.tabs.set(7, entry)
+  const oldState = entry.domState
+  bg.softDetachTab(7, entry, 'user')
+  await bg.reattachTab(7, entry)
+  assert.notEqual(entry.domState, oldState)
+  assert.equal(entry.domState.hadSuccess, true, 'the replay succeeded on this attachment')
+  assert.equal(oldState.hadSuccess, false)
+})
+
+function inspectTabReplyFixture() {
+  const source = readFileSync(new URL('./background.js', import.meta.url), 'utf8')
+  const start = source.indexOf("  if (method === 'ABExt.inspectTab') {")
+  const end = source.indexOf('  // Native Chrome tab duplication.', start)
+  assert.ok(start >= 0 && end > start)
+  const context = {
+    console,
+    Map,
+    tabs: new Map(),
+    replacedTabs: new Map(),
+    tabForTarget: () => null,
+    tabForSession: () => null,
+    tabIdFromSession: sessionId => {
+      const match = /^cb-tab-(\d+)$/.exec(sessionId || '')
+      return match ? Number(match[1]) : null
+    },
+    resolveFirstLiveTab,
+    loadReplacedTabs: async () => {},
+    inspectReplacement: async () => null,
+    withRelayTimeout: promise => promise,
+    userTouched: { list: () => [] },
+    getRelayHealth: () => ({}),
+    chrome: {
+      tabs: { get: async tabId => ({ id: tabId, status: 'complete' }) },
+      debugger: { getTargets: async () => [] },
+    },
+  }
+  vm.createContext(context)
+  vm.runInContext(
+    "async function invokeInspect(params) {\n  const method = 'ABExt.inspectTab';\n" +
+      source.slice(start, end) + '\n}',
+    context,
+  )
+  return context
+}
+
+test('inspectTab does not turn an echoed target into mapping evidence', async () => {
+  const fixture = inspectTabReplyFixture()
+  const params = { sessionId: 'cb-tab-7', targetId: 'pinned-target' }
+  const ordinary = await fixture.invokeInspect(params)
+  assert.equal(ordinary.targetId, params.targetId, 'legacy echo field is retained')
+  assert.equal(ordinary.debuggerAttached, false)
+  assert.equal(ordinary.discarded, false)
+  assert.equal(ordinary.frozen, false)
+  assert.ok(!('targetMappingMatches' in ordinary))
+
+  const probe = () => fixture.invokeInspect({ ...params, diagnostic: true })
+  const unbound = await probe()
+  for (const field of ['url', 'committedUrl', 'pendingUrl', 'title', 'sessionId', 'targetId'])
+    assert.ok(!(field in unbound), field)
+  assert.equal(unbound.targetMappingMatches, null, 'an echoed target is not a relay mapping')
+  assert.equal(unbound.chromeTabId, 7)
+  assert.equal(unbound.debuggerAttached, null)
+  assert.equal(unbound.discarded, null)
+  assert.equal(unbound.frozen, null)
+
+  fixture.tabs.set(7, { targetId: 'pinned-target', attached: false })
+  const bound = await probe()
+  assert.equal(bound.targetMappingMatches, true)
+  assert.equal(bound.debuggerAttached, false)
+
+  fixture.tabs.get(7).targetId = 'other-target'
+  const different = await probe()
+  assert.equal(different.targetMappingMatches, false)
 })
 
 test('parent observation still works after a child permission error', async () => {

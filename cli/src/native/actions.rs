@@ -3751,6 +3751,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // An internal probe (the `session handoff --wait` condition check) fails on
     // every tick until the user is done; it is not friction (#929).
     let counts_as_friction = counts_as_friction(cmd);
+    // The error reply and the friction diagnostic share one probe of the tab.
+    // This is the only probe this function sends; do not add a second call.
+    let relay_timeout_for_reply =
+        action != "a11y" && matches!(&result, Err(e) if super::browser::is_relay_timeout(e));
+    let relay_probe = if relay_timeout_for_reply {
+        match state.browser.as_ref() {
+            Some(mgr) => mgr.probe_pinned_tab().await,
+            None => None,
+        }
+    } else {
+        None
+    };
     // Friction auto-reporting (#65 followup): a genuine command failure is a data
     // point for "what's painful to drive". Record it locally (host only, never the
     // full URL) using the CACHED url so we never block. `--if-present` skips became
@@ -3761,7 +3773,8 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             .as_ref()
             .map(|m| m.cached_active_url())
             .unwrap_or_default();
-        crate::friction::record_now(action, e, &origin);
+        let diagnostic = super::browser::dom_enable_timeout_diagnostic(e, relay_probe.as_ref());
+        crate::friction::record_now(action, e, &origin, diagnostic);
     }
     // The nudge toward `chrome-use report`: the same failure twice, or an
     // `eval` right after a failed action (the agent scripting around us).
@@ -3793,10 +3806,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             // A renderer command that timed out on the relay: tell a busy page
             // (wait and retry) from a lost connection (fresh tab) by asking the
             // extension about the tab, which needs no renderer (#661).
-            let e = match state.browser.as_ref() {
-                Some(mgr) if super::browser::is_relay_timeout(&e) => {
-                    let diagnosed = match mgr.probe_pinned_tab().await {
-                        Some(probe) => super::browser::diagnose_relay_timeout(&e, &probe),
+            let e = match (relay_timeout_for_reply, state.browser.as_ref()) {
+                (true, Some(mgr)) => {
+                    let diagnosed = match relay_probe.as_ref() {
+                        Some(probe) => super::browser::diagnose_relay_timeout(&e, probe),
                         None => e.clone(),
                     };
                     // A native dialog (the TLS certificate picker) blocks

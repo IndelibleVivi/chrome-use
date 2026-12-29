@@ -664,7 +664,33 @@ EOF</code></pre>
         请到 <a href="https://github.com/leeguooooo/chrome-use/issues">GitHub issues</a> 提一条，附上确切命令与
         期望 vs 实际——嫌手动整理麻烦，跑 <code>chrome-use report [--open] [--json]</code>，它会把这份本地
         脱敏日志直接打包成一份可粘贴的 issue 正文（同样是本地生成、需要你手动触发，从不自动上传）。
-        也可以顺着相关页面继续：
+      </p>
+      <p>
+        运行 <code>chrome-use friction --json</code>，在 <code>data.recent</code> 里查看最近十条失败记录。
+        <code>DOM.enable</code> 超时的记录会多一个 <code>diagnostic</code> 对象。
+      </p>
+      <ul>
+        <li><code>kind</code> 为 <code>dom_enable_timeout</code>。<code>stage</code> 表示超时发生的阶段，
+          取值为 <code>dom_enable</code>、<code>debugger_recovery</code> 或 <code>other</code>。
+          <code>timeout_kind</code> 区分扩展中继的计时器（<code>relay</code>）和守护进程的计时器（<code>cdp</code>）。
+          <code>timeout_ms</code> 是设定的超时上限。</li>
+        <li><code>dom_enable_prior_success</code> 表示发出这次命令前，中继是否已在同一次调试器连接中
+          观察到页面级 <code>DOM.enable</code> 成功。重新连接后单独记录。子框架命令、旧版扩展、
+          调试器恢复和守护进程超时的记录中，这个字段为 null。</li>
+        <li><code>probe</code> 为 <code>alive</code>、<code>unreachable</code> 或 <code>not_run</code>。
+          中继记录的标签页映射指向会话锁定的目标时，<code>relay_target_mapping</code> 才是 <code>match</code>，
+          其余为 <code>unknown</code>。<code>chrome_tab_matches</code> 比较 Chrome 标签页 ID 与会话中编码的 ID。
+          两者都只反映探测时的状态。</li>
+        <li><code>debugger_attached</code>、<code>tab_discarded</code> 和 <code>tab_frozen</code> 沿用中继返回的布尔值，
+          缺失或无效时为 null。<code>tab_status</code> 为 <code>loading</code>、<code>complete</code>、
+          <code>unloaded</code> 或 <code>unknown</code>。<code>extension_worker_age_ms</code> 记录扩展报告的
+          service worker 已运行时长。</li>
+        <li>探测失败时，<code>probe_failure</code> 为 <code>probe_timeout</code>、
+          <code>tab_not_resolved</code> 或 <code>extension_error</code>。</li>
+      </ul>
+      <p>
+        <code>diagnostic</code> 对象只包含布尔值、计数和固定标签，省去 URL、标题、页面内容、原始 ID 及错误原文。
+        同一行原有的 <code>error</code> 字段仍保留原始错误的前 200 个字符。
       </p>
       <div class="du-cards cols-3">
         <a class="du-card" href="/real-chrome.html">

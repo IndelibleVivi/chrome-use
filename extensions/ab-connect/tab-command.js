@@ -116,6 +116,25 @@ export function isAttachmentCleanup(method, params) {
     Object.keys(params).length === 0
 }
 
+// Snapshot the attachment's own DOM.enable state before its command is sent.
+// The object is small and replaced on every attach/detach; mutating only this
+// captured object keeps a late success from marking a later attachment.
+function domStateSnapshot(deps, tabId) {
+  try {
+    const state = deps.domStateFor?.(tabId)
+    if (typeof state?.hadSuccess !== 'boolean') return null
+    return { state, priorSuccess: state.hadSuccess }
+  } catch {
+    return null
+  }
+}
+
+function noteDomEnablePriorSuccess(error, priorSuccess) {
+  if (typeof error?.message !== 'string' || error.message.includes('[dom-enable-prior-success='))
+    return
+  error.message += ` [dom-enable-prior-success=${priorSuccess}]`
+}
+
 /**
  * Dispatch to one debugger target. A child-frame failure must not tear down its
  * parent: a restricted OOPIF can fail while the top-level page is healthy, and
@@ -128,17 +147,23 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
   if (reset && childSessionId) {
     throw new Error('tab_reset: child session invalidated; rediscover frames before retrying')
   }
+  const domState = !childSessionId && method === 'DOM.enable'
+    ? domStateSnapshot(deps, tabId)
+    : null
   const dbg = childSessionId ? { tabId, sessionId: childSessionId } : { tabId }
   try {
-    return await withRelayTimeout(
+    const result = await withRelayTimeout(
       deps.sendCommand(dbg, method, params),
       `chrome.debugger.sendCommand(${method})`,
       deps.commandTimeoutMs ?? relayCommandBudgetMs(method, params),
       { payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS },
     )
+    if (domState) domState.state.hadSuccess = true
+    return result
   } catch (e) {
     if (isRelayTimeoutError(e)) {
       markTimedOut(deps.health, tabId, method)
+      if (domState) noteDomEnablePriorSuccess(e, domState.priorSuccess)
       throw e
     }
     if (isDebuggerAccessDenied(e)) {
@@ -165,15 +190,23 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
       void Promise.resolve(deps.reportTabIfGone?.(tabId)).catch(() => {})
       throw e
     }
+    const retryDomState = !childSessionId && method === 'DOM.enable'
+      ? domStateSnapshot(deps, recoveredTabId)
+      : null
     try {
-      return await withRelayTimeout(
+      const result = await withRelayTimeout(
         deps.sendCommand({ tabId: recoveredTabId }, method, params),
         `chrome.debugger.sendCommand(${method}) retry`,
         deps.commandTimeoutMs ?? relayCommandBudgetMs(method, params),
         { payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS },
       )
+      if (retryDomState) retryDomState.state.hadSuccess = true
+      return result
     } catch (retryError) {
-      if (isRelayTimeoutError(retryError)) markTimedOut(deps.health, recoveredTabId, method)
+      if (isRelayTimeoutError(retryError)) {
+        markTimedOut(deps.health, recoveredTabId, method)
+        if (retryDomState) noteDomEnablePriorSuccess(retryError, retryDomState.priorSuccess)
+      }
       // The initial attempt may have been rejected before dispatch, but the
       // attempt after reattachment can execute before losing its response.
       if (!REPEATABLE_COMMAND.test(method)) throw unconfirmedActionError(method, retryError)

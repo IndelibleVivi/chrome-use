@@ -4420,9 +4420,15 @@ Every command that genuinely FAILS is auto-recorded to a local JSONL log
 (~/.chrome-use/friction.jsonl) with its error category and the page host. This
 turns "what should we improve" into real usage data instead of guesswork.
 
-Privacy: LOCAL ONLY — never uploaded. Records the host (e.g. example.com), never
-the full URL/query/params. Opt out entirely: AGENT_BROWSER_NO_FRICTION_LOG=1.
-To send the maintainers a redacted draft of it: `chrome-use report`.
+The log stays local. The host field contains the hostname (e.g. example.com).
+Set AGENT_BROWSER_NO_FRICTION_LOG=1 to disable logging.
+
+Run `chrome-use friction --json` to inspect the last ten rows in `data.recent`.
+A DOM.enable timeout adds a `diagnostic` object with the stage, time budget,
+tab and debugger state, and prior DOM.enable success on the same attachment
+when known. It uses only flags, counts and fixed labels. The existing `error`
+field keeps up to 200 characters of the original message.
+Run `chrome-use report` to prepare a redacted draft.
 "##
         }
 

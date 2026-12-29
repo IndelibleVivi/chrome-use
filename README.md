@@ -6,6 +6,10 @@
 > check that `chrome-use tab --help` lists `--host <hostname>` before filtering.
 > Upstream v1.7.9 can silently ignore the filters and return unrelated tabs.
 >
+> This branch also records [`DOM.enable` timeout diagnostics](skill-data/core/references/troubleshooting.md#friction-log-and-bug-reports)
+> in the local friction log. Use the CLI and extension from this branch to see
+> whether the same debugger attachment had already completed `DOM.enable`.
+>
 > `chrome-use tab list --all --host example.com --match report --owner user --limit 5`
 
 **Give your agent a tab in the Chrome profile you already use.**

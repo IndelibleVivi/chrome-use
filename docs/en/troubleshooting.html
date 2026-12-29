@@ -734,7 +734,36 @@ EOF</code></pre>
         <a href="https://github.com/leeguooooo/chrome-use/issues">GitHub issues</a> with the exact command and expected vs
         actual—or skip the manual write-up and run <code>chrome-use report [--open] [--json]</code>, which packages that
         same local, de-identified log straight into a paste-ready issue body (also local and manually triggered, never
-        auto-uploaded). You can also keep going along the related pages:
+        auto-uploaded).
+      </p>
+      <p>
+        Run <code>chrome-use friction --json</code> and look in <code>data.recent</code> for the ten latest
+        failures. A <code>DOM.enable</code> timeout adds a <code>diagnostic</code> object to its row.
+      </p>
+      <ul>
+        <li><code>kind</code> is <code>dom_enable_timeout</code>. The <code>stage</code> is
+          <code>dom_enable</code>, <code>debugger_recovery</code>, or <code>other</code>.
+          <code>timeout_kind</code> identifies the timer that expired, <code>relay</code> in the extension
+          or <code>cdp</code> in the daemon. <code>timeout_ms</code> is the configured budget.</li>
+        <li><code>dom_enable_prior_success</code> says whether the relay had observed a successful page-level
+          <code>DOM.enable</code> on this debugger attachment before sending the command that timed out.
+          A reconnect starts fresh. Child frames, older relays, debugger recovery and daemon timeouts
+          leave this field null.</li>
+        <li><code>probe</code> is <code>alive</code>, <code>unreachable</code>, or <code>not_run</code>.
+          <code>relay_target_mapping</code> is <code>match</code> only when the relay maps the resolved tab
+          to the pinned target. Otherwise it is <code>unknown</code>. <code>chrome_tab_matches</code>
+          compares the Chrome tab id with the one encoded in the session. Both reflect the state at probe time.</li>
+        <li><code>debugger_attached</code>, <code>tab_discarded</code> and <code>tab_frozen</code> are null
+          unless the relay supplied a boolean. <code>tab_status</code> is <code>loading</code>,
+          <code>complete</code>, <code>unloaded</code> or <code>unknown</code>.
+          <code>extension_worker_age_ms</code> gives the worker's age when available.</li>
+        <li>If the probe fails, <code>probe_failure</code> is <code>probe_timeout</code>,
+          <code>tab_not_resolved</code> or <code>extension_error</code>.</li>
+      </ul>
+      <p>
+        The <code>diagnostic</code> object contains only flags, counts and fixed labels. It omits URLs, titles,
+        page content, raw ids and error text. The row's existing <code>error</code> field keeps up to
+        200 characters of the original message.
       </p>
       <div class="du-cards cols-3">
         <a class="du-card" href="/en/real-chrome.html">

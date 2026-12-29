@@ -3656,11 +3656,51 @@ pub enum TabProbe {
     /// Chrome returned tab metadata, which does not diagnose a CDP timeout.
     Alive {
         status: Option<String>,
-        discarded: bool,
-        frozen: bool,
+        discarded: Option<bool>,
+        frozen: Option<bool>,
+        evidence: TabProbeEvidence,
     },
     /// The tab probe failed; the reason may identify a closed tab or an unavailable probe.
     Unreachable(String),
+}
+
+/// Attachment and identity facts from the same `ABExt.inspectTab` reply that
+/// answered [`BrowserManager::probe_pinned_tab`]. Missing fields on older
+/// extensions stay unknown.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TabProbeEvidence {
+    pub debugger_attached: Option<bool>,
+    /// Whether the relay's own mapping for the resolved tab names the target
+    /// the command was sent to. `None` when the relay did not report it; a
+    /// known different mapping does not establish that the target is absent.
+    pub target_mapping_matches: Option<bool>,
+    /// Whether the reply still names the Chrome tab encoded in the session id.
+    pub chrome_tab_matches: Option<bool>,
+    pub extension_worker_age_ms: Option<u64>,
+}
+
+/// One bounded, privacy-safe friction diagnostic for a `DOM.enable` timeout.
+/// Every field is a bool, count, or fixed enum. It deliberately carries no URL,
+/// title, page content, raw CDP error text, or target/session/tab ids.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DomEnableTimeoutDiagnostic {
+    pub kind: &'static str,
+    pub stage: &'static str,
+    pub timeout_kind: &'static str,
+    pub timeout_ms: Option<u64>,
+    pub probe: &'static str,
+    pub probe_failure: Option<&'static str>,
+    /// `match` only when the relay's known mapping for the resolved tab names
+    /// the pinned target; `unknown` otherwise. This is a probe-time
+    /// observation, not evidence that the target is present or absent.
+    pub relay_target_mapping: &'static str,
+    pub chrome_tab_matches: Option<bool>,
+    pub debugger_attached: Option<bool>,
+    pub tab_status: &'static str,
+    pub tab_discarded: Option<bool>,
+    pub tab_frozen: Option<bool>,
+    pub extension_worker_age_ms: Option<u64>,
+    pub dom_enable_prior_success: Option<bool>,
 }
 
 /// Marks a relay timeout that already carries its diagnosis.
@@ -3702,6 +3742,129 @@ pub(crate) fn is_relay_timeout(error: &str) -> bool {
         && !error.contains("budget already scaled with the payload")
 }
 
+/// The stage and budget of a `DOM.enable` timeout, parsed only from the raw
+/// CDP error. A failed debugger recovery also surfaces under `DOM.enable`; it
+/// names its own inner stage, which is more useful than blaming the outer call.
+/// The prior-success marker is accepted only on this command's own relay
+/// timeout, never on recovery or direct CDP errors.
+fn dom_enable_timeout_meta(
+    error: &str,
+) -> Option<(&'static str, &'static str, Option<u64>, Option<bool>)> {
+    if let Some(start) = error.find("CDP error (DOM.enable):") {
+        let relevant = &error[start..];
+        if is_relay_timeout(relevant) {
+            let (_, after) = relevant.split_once("relay timeout after ")?;
+            let (budget, detail) = after.split_once("ms: ")?;
+            let timeout_ms = budget.trim().parse::<u64>().ok();
+            let stage = if detail.starts_with("chrome.debugger.sendCommand(DOM.enable)") {
+                "dom_enable"
+            } else if detail.starts_with("debugger recovery") {
+                "debugger_recovery"
+            } else {
+                "other"
+            };
+            let prior_success = if stage == "dom_enable" {
+                dom_enable_prior_success_marker(detail)
+            } else {
+                None
+            };
+            return Some((stage, "relay", timeout_ms, prior_success));
+        }
+    }
+    // The daemon can hit its own deadline on either transport.
+    let (_, rest) = error.split_once("CDP command timed out after ")?;
+    let (seconds, method) = rest.lines().next()?.split_once("s: ")?;
+    if method.split_whitespace().next() != Some("DOM.enable") {
+        return None;
+    }
+    let timeout_ms = seconds.trim().parse::<u64>().ok()?.saturating_mul(1000);
+    Some(("dom_enable", "cdp", Some(timeout_ms), None))
+}
+
+/// The extension appends this fixed marker only to a page-level DOM.enable
+/// relay timeout, with the boolean it captured before dispatch.
+fn dom_enable_prior_success_marker(detail: &str) -> Option<bool> {
+    match detail.lines().next()?.split_whitespace().next_back()? {
+        "[dom-enable-prior-success=true]" => Some(true),
+        "[dom-enable-prior-success=false]" => Some(false),
+        _ => None,
+    }
+}
+
+fn tab_status_for_diagnostic(status: Option<&str>) -> &'static str {
+    match status {
+        Some("loading") => "loading",
+        Some("complete") => "complete",
+        Some("unloaded") => "unloaded",
+        _ => "unknown",
+    }
+}
+
+fn probe_failure_for_diagnostic(reason: &str) -> &'static str {
+    if reason.contains("did not answer about the tab within 3 s") {
+        "probe_timeout"
+    } else if reason.contains("no longer exists") || reason.contains("no tab matches") {
+        // inspectTab reports this for a failed `chrome.tabs.get` too, so it is
+        // not evidence that the target is absent.
+        "tab_not_resolved"
+    } else {
+        "extension_error"
+    }
+}
+
+/// Build the friction diagnostic for a `DOM.enable` timeout. It reuses the
+/// probe the error reply already made; it never issues another request. Returns
+/// `None` for every other failure, so normal friction rows are unchanged.
+pub(crate) fn dom_enable_timeout_diagnostic(
+    error: &str,
+    probe: Option<&TabProbe>,
+) -> Option<DomEnableTimeoutDiagnostic> {
+    let (stage, timeout_kind, timeout_ms, prior_success) = dom_enable_timeout_meta(error)?;
+    let mut diagnostic = DomEnableTimeoutDiagnostic {
+        kind: "dom_enable_timeout",
+        stage,
+        timeout_kind,
+        timeout_ms,
+        probe: "not_run",
+        probe_failure: None,
+        relay_target_mapping: "unknown",
+        chrome_tab_matches: None,
+        debugger_attached: None,
+        tab_status: "unknown",
+        tab_discarded: None,
+        tab_frozen: None,
+        extension_worker_age_ms: None,
+        dom_enable_prior_success: prior_success,
+    };
+    match probe {
+        Some(TabProbe::Alive {
+            status,
+            discarded,
+            frozen,
+            evidence,
+        }) => {
+            diagnostic.probe = "alive";
+            diagnostic.relay_target_mapping = if evidence.target_mapping_matches == Some(true) {
+                "match"
+            } else {
+                "unknown"
+            };
+            diagnostic.chrome_tab_matches = evidence.chrome_tab_matches;
+            diagnostic.debugger_attached = evidence.debugger_attached;
+            diagnostic.tab_status = tab_status_for_diagnostic(status.as_deref());
+            diagnostic.tab_discarded = *discarded;
+            diagnostic.tab_frozen = *frozen;
+            diagnostic.extension_worker_age_ms = evidence.extension_worker_age_ms;
+        }
+        Some(TabProbe::Unreachable(reason)) => {
+            diagnostic.probe = "unreachable";
+            diagnostic.probe_failure = Some(probe_failure_for_diagnostic(reason));
+        }
+        None => {}
+    }
+    Some(diagnostic)
+}
+
 /// The relay gives one `Runtime.evaluate` / `Runtime.callFunctionOn` its flat
 /// command budget whatever the caller's `timeoutMs` is. A script that awaits
 /// longer than that on a healthy page is not a stalled tab: it keeps running
@@ -3736,7 +3899,15 @@ pub(crate) fn diagnose_relay_timeout(error: &str, probe: &TabProbe) -> String {
             status,
             discarded,
             frozen,
+            ..
         } => {
+            let flag = |value: Option<bool>| match value {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+            let discarded = flag(*discarded);
+            let frozen = flag(*frozen);
             format!(
                 "{error}\n{RELAY_TIMEOUT_DIAGNOSIS} Chrome still reports this tab \
                  (status: {}, discarded: {discarded}, frozen: {frozen}), but the CDP command \
@@ -11190,36 +11361,49 @@ impl BrowserManager {
         worlds
     }
 
-    /// Like `pinned_tab_summary`, but with the url Chrome reports for the tab
-    /// right now. While debugger access is blocked the daemon receives no page
-    /// events, so its cached url stays on the page where the block began. After
-    /// the user logs in and the tab moves on, the note kept naming the old page
-    /// (#357). `chrome.tabs` metadata needs no debugger access, so ask it and
-    /// refresh the cache. Falls back to the cached url when it cannot ask.
     /// After a renderer command timed out on the relay (#661): ask the
     /// extension about the pinned tab through `chrome.tabs`, which does not
     /// need the page's renderer. `None` off the relay or with no pinned tab.
+    /// Older extensions ignore `diagnostic` and send the full tab record.
     pub async fn probe_pinned_tab(&self) -> Option<TabProbe> {
         if !self.on_relay() {
             return None;
         }
         let pinned = self.active_target_id.clone()?;
         let page = self.pages.iter().find(|p| p.target_id == pinned)?;
+        let expected_tab = relay_chrome_tab_id(&page.session_id);
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(3),
             self.client.send_command_typed::<_, Value>(
                 "ABExt.inspectTab",
-                &json!({ "sessionId": page.session_id, "targetId": page.target_id }),
+                &json!({ "sessionId": page.session_id, "targetId": page.target_id, "diagnostic": true }),
                 None,
             ),
         )
         .await;
         Some(match reply {
-            Ok(Ok(info)) => TabProbe::Alive {
-                status: info.get("status").and_then(Value::as_str).map(String::from),
-                discarded: info.get("discarded") == Some(&Value::Bool(true)),
-                frozen: info.get("frozen") == Some(&Value::Bool(true)),
-            },
+            Ok(Ok(info)) => {
+                let chrome_tab_matches = expected_tab.and_then(|tab| {
+                    info.get("chromeTabId")
+                        .and_then(Value::as_i64)
+                        .map(|live| live == tab)
+                });
+                TabProbe::Alive {
+                    status: info.get("status").and_then(Value::as_str).map(String::from),
+                    discarded: info.get("discarded").and_then(Value::as_bool),
+                    frozen: info.get("frozen").and_then(Value::as_bool),
+                    evidence: TabProbeEvidence {
+                        debugger_attached: info.get("debuggerAttached").and_then(Value::as_bool),
+                        target_mapping_matches: info
+                            .get("targetMappingMatches")
+                            .and_then(Value::as_bool),
+                        chrome_tab_matches,
+                        extension_worker_age_ms: info
+                            .pointer("/relayHealth/workerAgeMs")
+                            .and_then(Value::as_u64),
+                    },
+                }
+            }
             Ok(Err(error)) => TabProbe::Unreachable(error),
             Err(_) => TabProbe::Unreachable(
                 "the extension did not answer about the tab within 3 s either".into(),
@@ -11227,6 +11411,12 @@ impl BrowserManager {
         })
     }
 
+    /// Like `pinned_tab_summary`, but with the url Chrome reports for the tab
+    /// right now. While debugger access is blocked the daemon receives no page
+    /// events, so its cached url stays on the page where the block began. After
+    /// the user logs in and the tab moves on, the note kept naming the old page
+    /// (#357). `chrome.tabs` metadata needs no debugger access, so ask it and
+    /// refresh the cache. Falls back to the cached url when it cannot ask.
     pub async fn live_pinned_tab_summary(&mut self) -> Option<(String, String)> {
         let pinned = self.active_target_id.clone()?;
         let index = self.pages.iter().position(|p| p.target_id == pinned)?;
@@ -17615,8 +17805,9 @@ mod tests {
             raw,
             &TabProbe::Alive {
                 status: Some("complete".into()),
-                discarded: false,
-                frozen: false,
+                discarded: Some(false),
+                frozen: Some(false),
+                evidence: TabProbeEvidence::default(),
             },
         );
         assert!(out.contains("one evaluation may take 8 s"), "{out}");
@@ -17625,8 +17816,9 @@ mod tests {
             "relay timeout after 25000ms: chrome.debugger.sendCommand(Page.captureScreenshot)",
             &TabProbe::Alive {
                 status: None,
-                discarded: false,
-                frozen: false,
+                discarded: Some(false),
+                frozen: Some(false),
+                evidence: TabProbeEvidence::default(),
             },
         );
         assert!(!shot.contains("one evaluation may take"), "{shot}");
@@ -17649,8 +17841,9 @@ mod tests {
             raw,
             &TabProbe::Alive {
                 status: Some("complete".into()),
-                discarded: false,
-                frozen: false,
+                discarded: Some(false),
+                frozen: Some(false),
+                evidence: TabProbeEvidence::default(),
             },
         );
         assert!(!busy.contains("restart the session and retry"), "{busy}");
@@ -17661,8 +17854,9 @@ mod tests {
             raw,
             &TabProbe::Alive {
                 status: Some("loading".into()),
-                discarded: false,
-                frozen: false,
+                discarded: Some(false),
+                frozen: Some(false),
+                evidence: TabProbeEvidence::default(),
             },
         );
         assert!(loading.contains("status: loading"), "{loading}");
@@ -17679,6 +17873,241 @@ mod tests {
     }
 
     #[test]
+    fn dom_enable_timeout_diagnostic_is_bounded_and_uses_probe_evidence() {
+        let raw = "CDP error (DOM.enable): relay timeout after 8000ms: \
+                   chrome.debugger.sendCommand(DOM.enable). The Chrome debugger stopped \
+                   responding; restart the session and retry. [diag in-flight=1] \
+                   https://private.example/secret?token=hunter2 \
+                   [dom-enable-prior-success=true]";
+        let probe = TabProbe::Alive {
+            status: Some("loading".into()),
+            discarded: Some(false),
+            frozen: Some(false),
+            evidence: TabProbeEvidence {
+                debugger_attached: Some(true),
+                target_mapping_matches: Some(true),
+                chrome_tab_matches: Some(true),
+                extension_worker_age_ms: Some(1234),
+            },
+        };
+        let diagnostic = dom_enable_timeout_diagnostic(raw, Some(&probe))
+            .expect("a DOM.enable relay timeout has a diagnostic");
+        assert_eq!(diagnostic.kind, "dom_enable_timeout");
+        assert_eq!(diagnostic.stage, "dom_enable");
+        assert_eq!(diagnostic.timeout_kind, "relay");
+        assert_eq!(diagnostic.timeout_ms, Some(8000));
+        assert_eq!(diagnostic.probe, "alive");
+        assert_eq!(diagnostic.relay_target_mapping, "match");
+        assert_eq!(diagnostic.chrome_tab_matches, Some(true));
+        assert_eq!(diagnostic.debugger_attached, Some(true));
+        assert_eq!(diagnostic.tab_status, "loading");
+        assert_eq!(diagnostic.tab_discarded, Some(false));
+        assert_eq!(diagnostic.tab_frozen, Some(false));
+        assert_eq!(diagnostic.extension_worker_age_ms, Some(1234));
+        assert_eq!(diagnostic.dom_enable_prior_success, Some(true));
+        let json = serde_json::to_string(&diagnostic).unwrap();
+        let value: Value = serde_json::from_str(&json).unwrap();
+        let keys: std::collections::BTreeSet<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "chrome_tab_matches",
+                "debugger_attached",
+                "dom_enable_prior_success",
+                "extension_worker_age_ms",
+                "kind",
+                "probe",
+                "probe_failure",
+                "relay_target_mapping",
+                "stage",
+                "tab_discarded",
+                "tab_frozen",
+                "tab_status",
+                "timeout_kind",
+                "timeout_ms",
+            ])
+        );
+        for leaked in [
+            "private.example",
+            "hunter2",
+            "chrome.debugger",
+            "CDP error",
+            "in-flight",
+        ] {
+            assert!(!json.contains(leaked), "{leaked} leaked into {json}");
+        }
+    }
+
+    #[test]
+    fn dom_enable_recovery_timeout_names_the_inner_stage() {
+        let raw = "CDP error (DOM.enable): tab_reset_failed: tab 2134 was reset; debugger \
+                   recovery could not be confirmed. It is retried on a later command after 5 s. \
+                   relay timeout after 8000ms: debugger recovery for tab 2134. The Chrome \
+                   debugger stopped responding; restart the session and retry.";
+        let diagnostic = dom_enable_timeout_diagnostic(
+            raw,
+            Some(&TabProbe::Unreachable(
+                "inspectTab: Chrome tab 7 no longer exists".into(),
+            )),
+        )
+        .expect("a recovery timeout under DOM.enable has a diagnostic");
+        assert_eq!(diagnostic.stage, "debugger_recovery");
+        assert_eq!(diagnostic.timeout_kind, "relay");
+        assert_eq!(diagnostic.timeout_ms, Some(8000));
+        assert_eq!(diagnostic.probe, "unreachable");
+        assert_eq!(diagnostic.probe_failure, Some("tab_not_resolved"));
+        assert_eq!(diagnostic.relay_target_mapping, "unknown");
+        assert_eq!(diagnostic.dom_enable_prior_success, None);
+        assert_eq!(diagnostic.tab_status, "unknown");
+        let json = serde_json::to_string(&diagnostic).unwrap();
+        assert!(!json.contains("Chrome tab"), "{json}");
+        assert!(!json.contains("2134"), "{json}");
+    }
+
+    #[test]
+    fn dom_enable_timeout_diagnostic_covers_direct_cdp_and_ignores_other_failures() {
+        let direct = dom_enable_timeout_diagnostic(
+            "CDP command timed out after 30s: DOM.enable\nSystem load is 40.0 on 8 CPUs; relay \
+             commands slow down sharply under load — this may not be a chrome-use fault.",
+            None,
+        )
+        .expect("a direct CDP timeout has a diagnostic");
+        assert_eq!(direct.stage, "dom_enable");
+        assert_eq!(direct.timeout_kind, "cdp");
+        assert_eq!(direct.timeout_ms, Some(30000));
+        assert_eq!(direct.probe, "not_run");
+        assert_eq!(direct.relay_target_mapping, "unknown");
+        assert_eq!(direct.dom_enable_prior_success, None);
+
+        let wrapped = dom_enable_timeout_diagnostic(
+            "first_tab_setup_failed: CDP error (DOM.enable): relay timeout after 8000ms: \
+             chrome.debugger.sendCommand(DOM.enable). The tab was closed.",
+            None,
+        )
+        .expect("a wrapped first-tab error still names the DOM.enable timeout");
+        assert_eq!(wrapped.stage, "dom_enable");
+        assert_eq!(wrapped.timeout_kind, "relay");
+
+        assert!(dom_enable_timeout_diagnostic(
+            "CDP error (Runtime.evaluate): relay timeout after 8000ms: \
+             chrome.debugger.sendCommand(Runtime.evaluate)",
+            None,
+        )
+        .is_none());
+        assert!(dom_enable_timeout_diagnostic(
+            "CDP error (DOM.enable): debugger_access_denied: Chrome blocked debugger access",
+            None,
+        )
+        .is_none());
+        assert!(dom_enable_timeout_diagnostic(
+            "CDP command timed out after 30s: Page.enable",
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn dom_enable_prior_success_is_unknown_when_the_relay_does_not_report_it() {
+        let raw = "CDP error (DOM.enable): relay timeout after 8000ms: \
+                   chrome.debugger.sendCommand(DOM.enable)";
+        let diagnostic = dom_enable_timeout_diagnostic(
+            raw,
+            Some(&TabProbe::Alive {
+                status: Some("complete".into()),
+                discarded: Some(false),
+                frozen: Some(false),
+                evidence: TabProbeEvidence::default(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(diagnostic.dom_enable_prior_success, None);
+        assert_eq!(diagnostic.debugger_attached, None);
+        assert_eq!(diagnostic.relay_target_mapping, "unknown");
+        assert_eq!(diagnostic.tab_status, "complete");
+    }
+
+    #[test]
+    fn dom_enable_probe_mismatches_are_observations_not_target_absence() {
+        let raw = "CDP error (DOM.enable): relay timeout after 8000ms: \
+                   chrome.debugger.sendCommand(DOM.enable)";
+        let probe = TabProbe::Alive {
+            status: None,
+            discarded: None,
+            frozen: None,
+            evidence: TabProbeEvidence {
+                debugger_attached: Some(false),
+                target_mapping_matches: Some(false),
+                chrome_tab_matches: Some(false),
+                extension_worker_age_ms: None,
+            },
+        };
+        let diagnostic = dom_enable_timeout_diagnostic(raw, Some(&probe)).unwrap();
+        assert_eq!(diagnostic.relay_target_mapping, "unknown");
+        assert_eq!(diagnostic.chrome_tab_matches, Some(false));
+        assert_eq!(diagnostic.debugger_attached, Some(false));
+        assert_eq!(diagnostic.tab_status, "unknown");
+        assert_eq!(diagnostic.tab_discarded, None);
+        assert_eq!(diagnostic.tab_frozen, None);
+        let json = serde_json::to_string(&diagnostic).unwrap();
+        assert!(!json.contains("target_present"), "{json}");
+    }
+
+    #[test]
+    fn dom_enable_prior_success_marker_is_limited_to_the_command_timeout() {
+        for (marker, expected) in [
+            ("[dom-enable-prior-success=true]", Some(true)),
+            ("[dom-enable-prior-success=false]", Some(false)),
+            ("[dom-enable-prior-success=maybe]", None),
+            ("[dom-enable-prior-success=true] trailing", None),
+            ("other text\n[dom-enable-prior-success=true]", None),
+            ("", None),
+        ] {
+            let raw = format!(
+                "CDP error (DOM.enable): relay timeout after 8000ms: \
+                 chrome.debugger.sendCommand(DOM.enable). {marker}"
+            );
+            let diagnostic = dom_enable_timeout_diagnostic(&raw, None).unwrap();
+            assert_eq!(diagnostic.dom_enable_prior_success, expected, "{raw}");
+        }
+
+        let annotated = "CDP error (DOM.enable): relay timeout after 8000ms: \
+                         chrome.debugger.sendCommand(DOM.enable). \
+                         [dom-enable-prior-success=false]\n\
+                         System load is 40.0 on 8 CPUs; relay commands slow down sharply under load";
+        let diagnostic = dom_enable_timeout_diagnostic(annotated, None).unwrap();
+        assert_eq!(
+            diagnostic.dom_enable_prior_success,
+            Some(false),
+            "a trailing load annotation does not hide the marker"
+        );
+
+        let recovery = "CDP error (DOM.enable): tab_reset_failed: tab 7 was reset; debugger \
+                        recovery could not be confirmed. relay timeout after 8000ms: debugger \
+                        recovery for tab 7. [dom-enable-prior-success=true]";
+        let diagnostic = dom_enable_timeout_diagnostic(recovery, None).unwrap();
+        assert_eq!(diagnostic.stage, "debugger_recovery");
+        assert_eq!(
+            diagnostic.dom_enable_prior_success, None,
+            "a recovery timeout did not dispatch the command"
+        );
+
+        let direct = "CDP command timed out after 30s: DOM.enable \
+                      [dom-enable-prior-success=true]";
+        let diagnostic = dom_enable_timeout_diagnostic(direct, None).unwrap();
+        assert_eq!(diagnostic.stage, "dom_enable");
+        assert_eq!(diagnostic.timeout_kind, "cdp");
+        assert_eq!(
+            diagnostic.dom_enable_prior_success, None,
+            "a daemon timeout carries no relay marker"
+        );
+    }
+
+    #[test]
     fn capture_timeout_metadata_does_not_invent_a_cause_or_replay() {
         let raw =
             "CDP error (Page.captureScreenshot): relay timeout after 8000ms [diag in-flight=1]";
@@ -17688,8 +18117,9 @@ mod tests {
                     raw,
                     &TabProbe::Alive {
                         status: status.map(str::to_owned),
-                        discarded,
-                        frozen,
+                        discarded: Some(discarded),
+                        frozen: Some(frozen),
+                        evidence: TabProbeEvidence::default(),
                     },
                 );
                 assert!(message.starts_with(raw));
@@ -20269,12 +20699,17 @@ mod protected_url_tests {
                 let cleanup_error = (method == "ABExt.clearExtensionFrames")
                     .then(|| records.1["error"].as_str())
                     .flatten();
+                // A DOM.enable timeout fixture exercises the snapshot path
+                // itself: the client adds the `CDP error (DOM.enable):`
+                // prefix, and the other reads must stay healthy.
+                let dom_enable_timeout = error.contains("chrome.debugger.sendCommand(DOM.enable)");
                 let failed = cleanup_error.is_some()
                     || (matches!(query, Query::Snapshot { .. }) && method == "DOM.enable")
                     || (method == "ABExt.inspectTab" && inspect_error.is_some())
-                    || (method == "Runtime.evaluate" && !error.is_empty())
+                    || (method == "Runtime.evaluate" && !error.is_empty() && !dom_enable_timeout)
                     || (!matches!(query, Query::Url)
                         && !error.is_empty()
+                        && !dom_enable_timeout
                         && method == "Page.getFrameTree");
                 let mut reply = if failed {
                     let message = if method == "ABExt.inspectTab" {
@@ -20341,6 +20776,81 @@ mod protected_url_tests {
         server.abort();
         let requests = log.lock().unwrap().clone();
         (result, requests)
+    }
+
+    #[tokio::test]
+    async fn probe_pinned_tab_uses_mapping_evidence_and_keeps_invalid_flags_unknown() {
+        for (reply, expected_mapping, expected_chrome, expected_discarded, expected_frozen) in [
+            (
+                json!({
+                    "chromeTabId": 7,
+                    "targetId": "target-7",
+                    "status": "complete",
+                    "discarded": "false",
+                    "frozen": 0,
+                    "debuggerAttached": true
+                }),
+                None,
+                Some(true),
+                None,
+                None,
+            ),
+            (
+                json!({
+                    "chromeTabId": "7",
+                    "targetId": "target-7",
+                    "targetMappingMatches": false,
+                    "status": "complete",
+                    "discarded": true,
+                    "frozen": false,
+                    "debuggerAttached": false
+                }),
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+            ),
+        ] {
+            relay_for_test(true);
+            let _guard = RelayGuard;
+            let (url, _) = fake_cdp::start_with(move |request| {
+                if request["method"] == "ABExt.inspectTab" {
+                    reply.clone()
+                } else {
+                    json!({})
+                }
+            })
+            .await;
+            let mut mgr = BrowserManager::for_test(
+                &url,
+                vec![PageInfo {
+                    tab_id: 7,
+                    label: None,
+                    target_id: "target-7".into(),
+                    session_id: "cb-tab-7".into(),
+                    url: "https://fixture.invalid/".into(),
+                    title: "Fixture".into(),
+                    target_type: "page".into(),
+                }],
+            )
+            .await;
+            mgr.relay_scoped = true;
+            let probe = mgr.probe_pinned_tab().await.unwrap();
+            match probe {
+                TabProbe::Alive {
+                    discarded,
+                    frozen,
+                    evidence,
+                    ..
+                } => {
+                    assert_eq!(evidence.target_mapping_matches, expected_mapping);
+                    assert_eq!(evidence.chrome_tab_matches, expected_chrome);
+                    assert_eq!(discarded, expected_discarded);
+                    assert_eq!(frozen, expected_frozen);
+                }
+                other => panic!("expected a live tab probe, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -20426,6 +20936,66 @@ mod protected_url_tests {
                 status
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dom_enable_relay_timeout_probes_the_tab_once_and_keeps_the_diagnosis() {
+        let body = "relay timeout after 8000ms: chrome.debugger.sendCommand(DOM.enable). \
+                    The Chrome debugger stopped responding; restart the session and retry. \
+                    [diag in-flight=1]";
+        let (out, seen) = query(
+            true,
+            body,
+            (
+                json!({
+                    "chromeTabId": 7,
+                    "targetId": "target-7",
+                    "targetMappingMatches": true,
+                    "status": "loading",
+                    "discarded": false,
+                    "frozen": false,
+                    "debuggerAttached": true,
+                    "relayHealth": { "workerAgeMs": 1234 }
+                }),
+                json!({}),
+            ),
+            Query::Snapshot {
+                requested: false,
+                adopted: false,
+            },
+        )
+        .await;
+        let out: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        assert_eq!(out["success"], false, "{out}");
+        let error = out["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("CDP error (DOM.enable): relay timeout after 8000ms:"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("CDP error (DOM.enable): CDP error"),
+            "the client prefix is applied once: {error}"
+        );
+        assert!(error.contains("Diagnosis:"), "{error}");
+        assert!(error.contains("status: loading"), "{error}");
+        assert_eq!(
+            seen.iter()
+                .filter(|request| request["method"] == "ABExt.inspectTab")
+                .count(),
+            1,
+            "the reply and the friction diagnostic share one probe: {seen:?}"
+        );
+        assert_eq!(
+            seen.iter()
+                .filter(|request| request["method"] == "DOM.enable")
+                .count(),
+            1
+        );
+        let probe = seen
+            .iter()
+            .find(|r| r["method"] == "ABExt.inspectTab")
+            .unwrap();
+        assert_eq!(probe["params"]["diagnostic"], true);
     }
 
     #[tokio::test]

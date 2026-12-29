@@ -1646,6 +1646,7 @@ async function listForeignFrameExtensions() {
 function tabCommandDependencies() {
   return {
     health: attachmentHealth,
+    domStateFor: (tabId) => tabs.get(tabId)?.domState ?? null,
     detachDebugger: async id => {
       // Recovery may reset only a tab already authorized by an attachment or
       // persisted ownership. Chrome still enforces protected-URL permissions.
@@ -2097,6 +2098,21 @@ async function handleForwardCdpCommand(msg) {
     }
     const { tabId, tab } = resolved;
     const entry = tabs.get(tabId);
+    if (params?.diagnostic === true) {
+      // The normal targetId can echo the request, even for an unbound tab.
+      // Compare the relay's own mapping and send only what the probe needs.
+      return {
+        relayHealth: { workerAgeMs: getRelayHealth().workerAgeMs },
+        chromeTabId: tabId,
+        targetMappingMatches: requestedTarget && typeof entry?.targetId === 'string' && entry.targetId
+          ? entry.targetId === requestedTarget
+          : null,
+        status: tab.status || null,
+        discarded: typeof tab.discarded === 'boolean' ? tab.discarded : null,
+        frozen: typeof tab.frozen === 'boolean' ? tab.frozen : null,
+        debuggerAttached: typeof entry?.attached === 'boolean' ? entry.attached : null,
+      };
+    }
     return {
       relayHealth: getRelayHealth(),
       chromeTabId: tabId,
@@ -2684,6 +2700,10 @@ function newTabEntry(tabId, sessionId, targetId, attached) {
     // false while idle-detached (issue #201): the relay still knows the tab, the
     // debugger is simply released until the next command.
     attached,
+    // DOM.enable success on THIS debugger attachment. A fresh object per
+    // attachment keeps a late reply from an old attachment from marking a
+    // reattached tab.
+    domState: attached ? { hadSuccess: false } : null,
     lastActivity: Date.now(),
     inflight: 0,
     // State-setting commands (X.enable, Emulation.set*, …) the daemon sent on
@@ -2713,6 +2733,8 @@ async function reattachTab(tabId, entry) {
       if (!/already attached|already being debugged/i.test(msg)) throw e;
     }
     entry.attached = true;
+    entry.domState = { hadSuccess: false };
+    const domState = entry.domState;
     void cursorOverlay.attached(tabId);
     entry.userDetached = false;
     entry.lastActivity = Date.now();
@@ -2720,7 +2742,10 @@ async function reattachTab(tabId, entry) {
     const arm = async (method, params) => {
       try {
         await trackedDebuggerCommand(dbg, method, params);
-      } catch {}
+        return true;
+      } catch {
+        return false;
+      }
     };
     await arm('Page.enable');
     await arm('Target.setAutoAttach', {
@@ -2732,7 +2757,7 @@ async function reattachTab(tabId, entry) {
       if (method === 'Page.enable' || method === 'Target.setAutoAttach') continue;
       // A binding exposed with stealth off is not re-added once it is on again.
       if (stealthBlockReason(cursorSettings, method, params)) continue;
-      await arm(method, params);
+      if (await arm(method, params) && method === 'DOM.enable') domState.hadSuccess = true;
     }
     return entry;
   })();
@@ -2751,6 +2776,7 @@ async function reattachTab(tabId, entry) {
 function softDetachTab(tabId, entry, reason) {
   if (!entry || entry.attached === false) return;
   entry.attached = false;
+  entry.domState = null;
   entry.lastActivity = Date.now();
   if (reason === 'user') entry.userDetached = true;
   for (const [sid, tid] of childSessionToTab.entries())
@@ -3504,6 +3530,7 @@ async function applyUpdateWhenIdle() {
     for (const [tabId, entry] of tabs.entries()) {
       if (!entry || entry.attached === false) continue;
       entry.attached = false;
+      entry.domState = null;
       for (const [sid, tid] of childSessionToTab.entries())
         if (tid === tabId) childSessionToTab.delete(sid);
       releases.push(chrome.debugger.detach({ tabId }).catch(() => {}));

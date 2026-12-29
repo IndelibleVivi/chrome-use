@@ -242,6 +242,7 @@ function worker({ tabs = [], storage = {} } = {}) {
 
 const idleTab = (lastActivity) => [7, {
   sessionId: 'cb-tab-7', targetId: 'T7', attached: true, inflight: 0, lastActivity, replay: new Map(),
+  domState: { hadSuccess: true },
 }]
 
 test('pending update + idle attached tab: the tab is released and the update applied', async () => {
@@ -262,6 +263,7 @@ test('pending update + idle attached tab: the tab is released and the update app
   assert.deepEqual(w.calls.detach, [7], 'the idle tab is released')
   assert.equal(w.calls.reload, 1, 'and the update applied')
   assert.equal(w.context.tabs.get(7).attached, false)
+  assert.equal(w.context.tabs.get(7).domState, null, 'a detached tab has no DOM attachment history')
   assert.equal(w.context.tabs.has(7), true, 'the relay record stays for the reconnect')
   assert.equal(w.store[UPDATE_HANDOFF_KEY].to, '0.5.36', 'the next worker keeps the tab owned')
   assert.equal(w.read('updatePending'), false)

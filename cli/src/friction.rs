@@ -8,10 +8,17 @@
 //! Privacy: LOCAL ONLY (no upload — matches the tool's no-tracking ethos), and we
 //! record the page **host**, never the full URL/query/params. Opt out entirely
 //! with `AGENT_BROWSER_NO_FRICTION_LOG=1`.
+//!
+//! A DOM.enable timeout may add one bounded `diagnostic` object built from the
+//! error's stage/budget and the existing tab probe. That object carries only
+//! booleans, counts and fixed enums: no URL, title, page content, raw ids or
+//! error text. The existing row still stores its `error` field, the original
+//! message truncated to 200 characters.
 
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::native::browser::DomEnableTimeoutDiagnostic;
 use serde_json::{json, Value};
 
 /// `~/.chrome-use/friction.jsonl` (sibling of the relay/state files).
@@ -79,15 +86,42 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// Append one friction record. Best-effort + cheap; never fails a command.
-/// `now_unix` is passed in (callers stamp it) to keep this pure-ish and testable.
-pub fn record(action: &str, error: &str, origin: &str, now_unix: u64) {
+/// Only the allowlisted diagnostic can extend the local row. The report
+/// draft continues to use the existing error and category.
+pub fn record_now(
+    action: &str,
+    error: &str,
+    origin: &str,
+    diagnostic: Option<DomEnableTimeoutDiagnostic>,
+) {
     // Tests drive real commands into deliberate failures; written to the
     // user's log, they crowded out real usage (4000 lines, most of them
     // `nonexistent_action_xyz` and fixture pages).
     if cfg!(test) || std::env::var("AGENT_BROWSER_NO_FRICTION_LOG").is_ok() {
         return;
     }
-    let rec = json!({
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let rec = record_value(action, error, origin, now, diagnostic);
+    let path = friction_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = append_record(&path, &rec);
+}
+
+/// The exact JSONL row. Pure so the optional diagnostic and its privacy
+/// boundary can be tested without writing to the user's log.
+fn record_value(
+    action: &str,
+    error: &str,
+    origin: &str,
+    now_unix: u64,
+    diagnostic: Option<DomEnableTimeoutDiagnostic>,
+) -> Value {
+    let mut rec = json!({
         "ts": now_unix,
         "action": action,
         "category": categorize(error),
@@ -98,11 +132,10 @@ pub fn record(action: &str, error: &str, origin: &str, now_unix: u64) {
         // instead of everything the machine ever logged.
         "session": std::env::var("AGENT_BROWSER_SESSION").ok(),
     });
-    let path = friction_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(diagnostic) = diagnostic {
+        rec["diagnostic"] = json!(diagnostic);
     }
-    let _ = append_record(&path, &rec);
+    rec
 }
 
 /// Append `rec` as one line in a single write. Every session's daemon appends
@@ -117,15 +150,6 @@ fn append_record(path: &std::path::Path, rec: &Value) -> std::io::Result<()> {
         .append(true)
         .open(path)?
         .write_all(line.as_bytes())
-}
-
-/// Convenience for the daemon: stamp the time and record.
-pub fn record_now(action: &str, error: &str, origin: &str) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    record(action, error, origin, now);
 }
 
 /// Parse the log into records (skipping malformed lines).
@@ -416,6 +440,38 @@ fn report_suggestion(key: &str, reason: &str, count: u32, session: &str) -> Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dom_enable_diagnostic_is_one_extra_object_on_the_existing_row() {
+        let error = "CDP error (DOM.enable): relay timeout after 8000ms: chrome.debugger.sendCommand(DOM.enable)";
+        let diagnostic = crate::native::browser::dom_enable_timeout_diagnostic(error, None);
+        let rec = record_value(
+            "snapshot",
+            error,
+            "https://example.com/private/path?token=secret",
+            42,
+            diagnostic,
+        );
+        assert_eq!(rec["ts"], 42);
+        assert_eq!(rec["action"], "snapshot");
+        assert_eq!(rec["category"], "timeout");
+        assert_eq!(rec["host"], "example.com");
+        assert_eq!(rec["diagnostic"]["kind"], "dom_enable_timeout");
+        assert_eq!(rec["diagnostic"]["timeout_ms"], 8000);
+        assert!(
+            !rec.to_string().contains("token=secret"),
+            "the row keeps host only, no URL: {rec}"
+        );
+
+        let plain = record_value(
+            "click",
+            "Element not found: #x",
+            "https://example.com/a",
+            43,
+            None,
+        );
+        assert!(plain.get("diagnostic").is_none());
+    }
 
     #[test]
     fn concurrent_records_stay_one_parseable_line_each() {

@@ -224,6 +224,33 @@ Unexpected failures are logged locally by `chrome-use friction` (disable with
 `AGENT_BROWSER_NO_FRICTION_LOG=1`). Nothing leaves the machine until a report
 is filed with the user's OK.
 
+Run `chrome-use friction --json` to see the ten latest rows in `data.recent`.
+For a `DOM.enable` timeout, check the row's `diagnostic` object.
+
+- `kind` is `dom_enable_timeout`. The `stage` is `dom_enable`,
+  `debugger_recovery`, or `other`. The `timeout_kind` identifies the timer
+  that expired, `relay` in the extension or `cdp` in the daemon.
+  `timeout_ms` is the configured budget.
+- `probe` is `alive`, `unreachable`, or `not_run`. `relay_target_mapping` is
+  `match` only when the relay's own mapping for the resolved tab names the
+  pinned target. Otherwise it is `unknown`. `chrome_tab_matches` compares the
+  resolved Chrome tab id with the one encoded in the session. Both reflect
+  what the relay observed at probe time. The pinned target can change.
+- `debugger_attached`, `tab_discarded`, and `tab_frozen` are true or false only
+  when the relay reported a boolean. Missing or invalid values stay null.
+  `tab_status` is `loading`, `complete`, `unloaded`, or `unknown`.
+  `probe_failure` is `probe_timeout`, `tab_not_resolved`, or `extension_error`
+  when the probe did not return tab metadata. `extension_worker_age_ms` is the
+  relay worker age when reported.
+- `dom_enable_prior_success` says whether the relay had observed a successful
+  page-level `DOM.enable` on this debugger attachment before sending the
+  command that timed out. A reconnect starts fresh. Child frames, older
+  relays, debugger recovery and daemon timeouts leave this field null.
+
+The `diagnostic` object contains only flags, counts and fixed labels. It omits
+URLs, titles, page content, raw ids and error text. The row's existing `error`
+field keeps up to 200 characters of the original message.
+
 **When to offer a report.** chrome-use got in your way: a command failed and
 you worked around it (often with `eval`), an error sent you the wrong way, or
 a feature you needed was missing. Finish the task first, then offer it in one
