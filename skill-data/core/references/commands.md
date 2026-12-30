@@ -100,12 +100,20 @@ chrome-use read <url> --llms index     # Nearest llms.txt (or --llms full); --ra
 ## Sessions
 
 ```bash
-chrome-use session name "🔎 track a parcel"   # label this session's tab group
-chrome-use session name                        # show the current label
+chrome-use --session work session name --json                   # read the name and label
+chrome-use --session work session name "Order tracking" --json  # set the name
+chrome-use --session work session name --clear                  # clear this session's name only
 ```
 
-Set the label first thing in a task, before opening tabs. Without one the group
-shows the session id, which is meaningless to the person whose browser it is.
+The first browser command over the default extension connection normally joins
+the project group. A fresh session started with `--browser` skips that step.
+Once joined, setting a name updates the shared title. In JSON, `name` is this
+session's own name (or null) and `label` is the stored title requested for new
+tabs, including the ✦ mark. Renaming open groups is best effort. On a label
+change, `renamedExistingGroup` reports whether the extension renamed at least
+one group. It is also true if the label stayed the same, without a live check.
+For a literal title starting with a dash, use `session name -- --draft` only
+when `chrome-use session --help` documents this separator.
 
 ## Accessibility actions (beyond a click)
 
@@ -372,13 +380,17 @@ chrome-use downloads --clear               # Clear download history, not files
 ## Local HTTP API
 
 ```bash
-PORT=$(chrome-use stream status --json | jq -r '.data.port')
-ORIGIN="http://127.0.0.1:$PORT"
-curl -fsS "$ORIGIN/api/v1/status"
-curl -fsS -X POST "$ORIGIN/api/v1/command" \
+STATUS=$(chrome-use stream status --json)
+ORIGIN="http://127.0.0.1:$(jq -r '.data.port' <<<"$STATUS")"
+AUTH="Authorization: Bearer $(cat "$(jq -r '.data.tokenFile' <<<"$STATUS")")"
+curl -fsS -H "$AUTH" "$ORIGIN/api/v1/status"
+curl -fsS -X POST "$ORIGIN/api/v1/command" -H "$AUTH" \
   -H "Origin: $ORIGIN" -H 'Content-Type: application/json' \
   -d '{"id":"curl-1","action":"snapshot","interactive":true}'
 ```
+
+Every request needs the token; HTTP 401 means it is missing or the daemon
+restarted with a new one (read the file again).
 
 Failure envelopes expose `success`, `error`, `code`, and `retryable` through
 CLI JSON, MCP structured content, and HTTP.
@@ -511,6 +523,8 @@ relay it reads `chrome.tabs.query` and `ABExt.state` (ab-connect 0.5.25+); on
 direct CDP, `Target.getTargets` and `Browser.getWindowForTarget`. Nothing is
 attached, activated, focused, moved or reloaded, and no page content is read.
 
+Check for `--host <hostname>` in `chrome-use tab --help` first. Older CLIs can
+silently ignore filters and return unrelated tabs.
 Search the original title or URL with `--match <text>` (literal, ignoring case).
 Use nonblank text without a leading hyphen.
 Pass a bare hostname to `--host`. For example, `docs.example` includes
@@ -713,6 +727,12 @@ loading remains controlled by Chrome.
 and endpoint on subsequent commands. The top-level `adopt` command still selects
 the extension relay; use `tab adopt` for direct CDP. Adoption
 attaches an existing tab in the current daemon and never navigates it.
+
+If the extension finds no match, `adopt` and `tab adopt` give only the eligible
+tab count when available. Check the selected profile and retry with a distinctive
+part of the current URL or an attached tab's targetId. If the task calls for
+listing tabs across the profile, use the `chrome-tab:<id>` handle from
+`tab list --all` to name an unattached tab exactly.
 
 `tab new` (and `click --new-tab`, `open --new-tab`) replays the session's setup
 onto the new tab before its first document loads: user agent, `set headers`,

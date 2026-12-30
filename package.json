@@ -1,7 +1,7 @@
 {
   "name": "chrome-use",
   "private": true,
-  "version": "1.7.9",
+  "version": "1.7.12",
   "description": "chrome-use \u2014 drive your real, logged-in Chrome from any AI agent, stealth by default",
   "type": "module",
   "packageManager": "pnpm@11.1.3",

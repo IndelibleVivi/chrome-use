@@ -200,6 +200,7 @@ function domAttachmentFixture() {
     cursorOverlay: { attached: async () => {} },
     stealthBlockReason: () => null,
     trackedDebuggerCommand: async () => ({}),
+    requireNoExtensionPage: async tabId => { assert.equal(tabId, 7) },
     withRelayTimeout: promise => promise,
     setBadge() {},
     chrome: { debugger: { attach: async () => {}, detach: async () => {} } },
