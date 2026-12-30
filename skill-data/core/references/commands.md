@@ -538,6 +538,8 @@ before clipping and `--limit`, so `total`, `shown` and `omitted` count matches.
 Direct CDP sorts the first 1,000 matches. When `windowsPartial` is true,
 `windows` is a lower bound. The CLI verifies the `tab-list-filters`
 capability and the daemon's filter echo before showing filtered results.
+The MCP server checks the CLI's reply too, in case the binary changed after
+the server started.
 
 For a running hosted Chrome, pass the full browser-level WebSocket URL:
 `chrome-use --cdp "$CDP_URL" --json tab list --all`. Keep the URL's path

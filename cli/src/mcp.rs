@@ -2100,10 +2100,33 @@ fn call_scroll(arguments: &Value) -> Result<Value, ProtocolError> {
 /// duplicate [tabId] [--label <name>]` | `tab adopt <spec>` | `tab inspect
 /// <tabId>` | `tab close [tabId]` | `tab <tabId> [--activate]`.
 fn call_tabs(arguments: &Value) -> Result<Value, ProtocolError> {
-    run_tool(arguments, tabs_args(arguments)?)
+    let (args, expected) = tab_request(arguments)?;
+    let result = run_tool(arguments, args)?;
+    Ok(checked_tab_result(expected.as_ref(), result))
 }
 
-fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+/// A long-running server can spawn an older CLI after an in-place install.
+/// Withhold the entire result, including stdout, if the CLI ignored a filter.
+fn checked_tab_result(expected: Option<&Value>, result: Value) -> Value {
+    let Some(filters) = expected else {
+        return result;
+    };
+    let reply = &result["structuredContent"]["response"];
+    if reply["data"].get("filters") == Some(filters)
+        || (reply["success"] == false && reply["data"].is_null())
+    {
+        return result;
+    }
+    json!({
+        "isError": true,
+        "content": [{
+            "type": "text",
+            "text": "The CLI did not confirm the requested tab filters. Listing withheld. Check the installed CLI and restart the MCP server."
+        }]
+    })
+}
+
+fn tab_request(arguments: &Value) -> Result<(Vec<String>, Option<Value>), ProtocolError> {
     let action = required_string(arguments, "action")?;
     let filters = ["match", "host", "owner"];
     if action != "list" && filters.iter().any(|key| arguments.get(*key).is_some()) {
@@ -2112,6 +2135,7 @@ fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
         ));
     }
     let mut args = vec!["tab".to_string()];
+    let mut expected = None;
     match action.as_str() {
         "list" => {
             // A misspelled filter could otherwise return the whole profile.
@@ -2143,8 +2167,11 @@ fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
             // Reject malformed values before spawning a CLI, including values
             // that the child would consume as global switches.
             let rest: Vec<_> = args[1..].iter().map(String::as_str).collect();
-            crate::commands::tab_list_command("", &rest)
+            let (_, filter) = crate::commands::tab_list_command("", &rest)
                 .map_err(|error| ProtocolError::invalid_params(error.format()))?;
+            if !filter.is_empty() {
+                expected = Some(filter.to_json());
+            }
         }
         "new" => {
             args.push("new".to_string());
@@ -2219,7 +2246,7 @@ fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
             )))
         }
     }
-    Ok(args)
+    Ok((args, expected))
 }
 
 /// `extract [--frame <f>] --schema <json>`.
@@ -3111,6 +3138,44 @@ mod tests {
                 .unwrap(),
             vec!["diag", "pages", "--watch", "30"]
         );
+    }
+
+    fn tabs_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+        tab_request(arguments).map(|(args, _)| args)
+    }
+
+    #[test]
+    fn mcp_withholds_all_output_when_the_child_ignores_a_filter() {
+        let (_, expected) = tab_request(&json!({
+            "action": "list", "all": true, "host": "DOCS.example", "match": "Report"
+        }))
+        .ok()
+        .unwrap();
+        let filters = json!({"host":["docs.example"], "match":["report"]});
+        assert_eq!(expected.as_ref(), Some(&filters));
+        let child = |data: Value| {
+            let response = json!({"success":true, "data":data});
+            tool_result_from_run(CliRun {
+                exit_code: Some(0),
+                stdout: response.to_string(),
+                stderr: String::new(),
+            })
+        };
+        for reply in [
+            child(json!({"browserTabs":[{"title":"unrelated"}]})),
+            child(json!({"browserTabs":[{"title":"unrelated"}], "filters":{"match":["report"]}})),
+            json!({"structuredContent":{"stdout":"partial unrelated output"},"isError":true}),
+        ] {
+            let blocked = checked_tab_result(expected.as_ref(), reply);
+            assert_eq!(blocked["isError"], true);
+            assert!(!blocked.to_string().contains("unrelated"));
+        }
+        let valid = child(json!({"browserTabs":[], "filters": filters}));
+        assert_eq!(checked_tab_result(expected.as_ref(), valid.clone()), valid);
+        let error = json!({"isError":true,"structuredContent":{"response":{"success":false,"error":"no daemon"}}});
+        assert_eq!(checked_tab_result(expected.as_ref(), error.clone()), error);
+        let plain = child(json!({"browserTabs":[]}));
+        assert_eq!(checked_tab_result(None, plain.clone()), plain);
     }
 
     #[test]
