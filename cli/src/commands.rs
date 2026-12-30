@@ -40,7 +40,10 @@ const TAB_LIST_USAGE: &str = "tab list [--full] [--all [--limit <n>] [--match <t
 /// the connected profile (read-only). `--limit` bounds the rows and the
 /// filter flags narrow them; all of those need `--all`, and a filter token
 /// anywhere else is refused instead of being ignored.
-pub(crate) fn tab_list_command(id: &str, rest: &[&str]) -> Result<Value, ParseError> {
+pub(crate) fn tab_list_command(
+    id: &str,
+    rest: &[&str],
+) -> Result<(Value, crate::native::browser::TabListFilter), ParseError> {
     let invalid = |message: String| ParseError::InvalidValue {
         message,
         usage: TAB_LIST_USAGE,
@@ -82,8 +85,8 @@ pub(crate) fn tab_list_command(id: &str, rest: &[&str]) -> Result<Value, ParseEr
     if cmd.get("limit").is_some() && cmd.get("all").is_none() {
         return Err(invalid("--limit applies to `tab list --all` only".into()));
     }
-    crate::native::browser::TabListFilter::from_command(&cmd).map_err(invalid)?;
-    Ok(cmd)
+    let filter = crate::native::browser::TabListFilter::from_command(&cmd).map_err(invalid)?;
+    Ok((cmd, filter))
 }
 
 /// `pick` arguments: `<target> --option <text…>` or the positional sugar
@@ -3443,17 +3446,18 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
         "tab" | "tabs" => {
             // A listing flag commits this to the list parser. Even a typo
             // followed by a value must never turn `tab --all` into a switch.
+            let list = || tab_list_command(&id, &rest).map(|(cmd, _)| cmd);
             if rest.iter().any(|arg| {
                 matches!(
                     arg.split('=').next(),
                     Some("--all" | "--limit" | "--match" | "--host" | "--owner")
                 )
             }) {
-                return tab_list_command(&id, &rest);
+                return list();
             }
             let subcommand = rest.iter().copied().find(|arg| !arg.starts_with("--"));
             match subcommand {
-                Some("list") | None => tab_list_command(&id, &rest),
+                Some("list") | None => list(),
                 Some("new") => {
                     // Accepted forms:
                     //   tab new [url]
